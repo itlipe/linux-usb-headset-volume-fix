@@ -12,63 +12,65 @@ Testado no CachyOS (Arch Linux) com PipeWire 1.6 e WirePlumber 0.5. Deve funcion
 
 ## Por que o problema acontece
 
-O dongle desses fones tem um controle de volume de hardware quebrado:
+O dongle desses fones tem dois defeitos no volume de hardware:
 
-- O range em dB é quase nulo (0,00 a 0,39 dB). Quando o sistema tenta baixar o volume, o cálculo do PipeWire despenca para o silêncio.
-- O canal esquerdo fica num controle separado (`PCM,1`) que o sistema não inicializa, então ele fica em 0%.
+- O range em dB é quase nulo (0,00 a 0,39 dB). Quando o sistema tenta aplicar um volume mais baixo, o cálculo despenca para o silêncio.
+- Os canais ficam em controles separados: um controle estéreo `PCM` (index 0) e outro só para o canal esquerdo (`PCM,1`, index 1). O sistema não inicializa o segundo, que fica em 0% — por isso só um lado toca.
 
-Não é problema do Linux: o aparelho se apresenta errado. A solução é o volume ser controlado por *software* (o PipeWire) e o hardware ficar fixo em 100%.
+Não é problema do Linux: o aparelho se apresenta errado. A solução é o volume ser controlado por *software* (o PipeWire), com o mixer de hardware sempre em 100%.
+
+## Por que a regra precisa ser global
+
+No boot, antes de você fazer login, a **tela de login (greeter)** também inicia PipeWire/WirePlumber. Uma configuração só no seu usuário (`~/.config/wireplumber`) não vale para o greeter — e ele aplica o volume quebrado do dongle e zera um dos canais.
+
+Por isso o script instala a regra em `/etc/wireplumber/wireplumber.conf.d/` (vale para todos os usuários/sessões) **e** uma regra do udev que religa os dois controles PCM a 100 sempre que a placa aparece (no boot e se você reconectar o dongle).
 
 ## Como usar
 
-Baixe o `fix-volume-usb.sh` (ou clone o repositório) e rode:
+Com o fone conectado:
 
 ```bash
 chmod +x fix-volume-usb.sh
-./fix-volume-usb.sh
+sudo ./fix-volume-usb.sh
 ```
 
 O script:
 
-1. mostra o aparelho encontrado;
-2. pede sua senha uma vez (para guardar o ajuste do mixer);
-3. aplica a correção e reinicia o WirePlumber.
+1. encontra o aparelho (aquele com o controle extra `PCM,1`);
+2. instala a regra global do WirePlumber casando por USB vendor/product ID (`api.alsa.soft-mixer`, `api.alsa.ignore-dB`, `api.alsa.split-enable = false`);
+3. instala o helper `/usr/local/bin/usb-volume-fix-reset` e a regra de udev que roda ele a cada vez que a placa de som é registrada;
+4. liga os dois controles `PCM Playback Volume` (index 0 e 1) em 100 agora, salva com `alsactl store` e recarrega as regras do udev.
 
-Depois é só testar baixando o volume: o som deve sair nos dois lados em qualquer nível.
+Se o som não mudar na hora, rode no seu usuário:
 
-**Requisitos:** PipeWire + WirePlumber, `amixer` (`alsa-utils`), `udevadm` (`systemd`) e `sudo`.
+```bash
+systemctl --user restart wireplumber
+```
 
-## O que o script faz
-
-1. **Detecta o defeito:** procura placas de som com um controle extra chamado `'PCM',1` (em `amixer -c N scontrols`).
-2. **Descobre o aparelho pelo USB:** lê `ID_VENDOR_ID` e `ID_MODEL_ID` com `udevadm info`.
-3. **Cria a regra do WirePlumber** em `~/.config/wireplumber/wireplumber.conf.d/51-usb-volume-fix.conf`, casando por vendor e product ID (funciona mesmo se o nome do modelo mudar):
-   - `api.alsa.soft-mixer = true` (volume por software)
-   - `api.alsa.ignore-dB = true` (ignora o range em dB quebrado do aparelho)
-   - `api.alsa.split-enable = false`
-4. **Liga o canal esquerdo:** `amixer -c N cset "name='PCM Playback Volume',index=1" 100`.
-5. **Persiste o ajuste:** `sudo alsactl store N`, para continuar valendo depois de reiniciar o computador.
-6. **Reinicia o WirePlumber:** `systemctl --user restart wireplumber`.
+**Requisitos:** PipeWire + WirePlumber, `amixer` (`alsa-utils`) e `udevadm` (`systemd`).
 
 ## Desfazer
 
 ```bash
-rm ~/.config/wireplumber/wireplumber.conf.d/51-usb-volume-fix.conf
+sudo rm -f /etc/wireplumber/wireplumber.conf.d/51-usb-volume-fix.conf \
+           /etc/udev/rules.d/90-usb-audio-volume-fix.rules \
+           /usr/local/bin/usb-volume-fix-reset
+sudo udevadm control --reload-rules
 systemctl --user restart wireplumber
 ```
 
 ## Observações
 
-- Se você desconectar e reconectar o dongle com o computador ligado, o canal esquerdo pode voltar a zerar. Basta rodar o script de novo.
 - Se o microfone estiver mudo: `pactl set-source-mute @DEFAULT_SOURCE@ 0`.
+- O número da placa (`card0`, `card2`…) muda de boot para boot; o script e as regras não dependem dele.
 
 ## English quick version
 
-If your USB headset only works at 100% volume and/or only on one side (USB ID `040b:0897`, e.g. Havit Fuxi-H3, Redragon H848), run `./fix-volume-usb.sh`.
+If your USB headset only works at 100% volume and/or only on one side (USB ID `040b:0897`, e.g. Havit Fuxi-H3, Redragon H848), run `sudo ./fix-volume-usb.sh` with the headset plugged in.
 
-The script detects affected cards (they expose an extra ALSA control named `PCM,1`), writes a WirePlumber rule that matches by USB vendor/product ID and forces a software mixer, turns the left-channel control up, saves the mixer state with `alsactl store`, and restarts WirePlumber.
+It detects affected cards (they expose an extra ALSA control named `PCM,1`), installs a **system-wide** WirePlumber rule matched by USB vendor/product ID to force a software mixer, plus a udev rule/helper that sets both `PCM Playback Volume` controls (index 0 and 1) to 100 every time the sound card is registered (boot and dongle replug). The global rule matters because the login screen (greeter) also starts PipeWire/WirePlumber before you log in.
 
-To undo: remove `~/.config/wireplumber/wireplumber.conf.d/51-usb-volume-fix.conf` and restart WirePlumber.
+To undo: remove the three files listed above and reload udev.
 
 ## Créditos
 
